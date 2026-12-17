@@ -1,15 +1,26 @@
 import os
 import stripe
 from dotenv import load_dotenv
-from fastapi import FastAPI, Form, HTTPException
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse, HTMLResponse
 
 load_dotenv()
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
 
 BASE_URL = os.getenv("BASE_URL","http://localhost:3000")
 
-FAKE_USER = {"id": 1, "email": "test@example.com", "stripe_customer_id": None}
+FAKE_USER = {
+    "id": 1,
+    "email": "test@example.com",
+    "stripe_customer_id": None,
+    "subscription_id": None,
+    "subscription_status": "none",   # none | active | past_due | canceled ...
+    "price_id": None,
+}
+
+# Event IDs we've already handled (Stripe can deliver the same event twice).
+PROCESSED_EVENTS = set()
 
 # Price IDs we allow users to buy (set in .env). Filter out unset ones.
 ALLOWED_PRICES = {
@@ -84,3 +95,75 @@ def pricing():
 @app.get("/success", response_class=HTMLResponse)
 def success(session_id: str):
     return "<h1>Thanks! Your payment is being confirmed.</h1><a href='/pricing'>Back</a>"
+
+# ---------------------------------------------------------------- Webhooks ---
+
+def update_user_from_subscription(sub):
+    """Copy the facts we care about from a Stripe Subscription onto our user."""
+    # With a real DB you'd look the user up by sub["customer"]. We have one user.
+    if sub["customer"] != FAKE_USER["stripe_customer_id"]:
+        print("Webhook for unknown customer", sub["customer"])
+        return
+    FAKE_USER["subscription_id"] = sub["id"]
+    FAKE_USER["subscription_status"] = sub["status"]
+    FAKE_USER["price_id"] = sub["items"]["data"][0]["price"]["id"]
+
+
+@app.post("/webhook")
+async def stripe_webhook(request: Request):
+    # 1. Raw bytes: the signature is computed over the exact body Stripe sent.
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature")
+
+    # 2. Verify the event really came from Stripe.
+    try:
+        event = stripe.Webhook.construct_event(payload, sig_header, WEBHOOK_SECRET)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid payload")
+    except stripe.SignatureVerificationError:
+        raise HTTPException(status_code=400, detail="Invalid signature")
+
+    # 3. Idempotency: skip events we've already processed.
+    if event["id"] in PROCESSED_EVENTS:
+        return {"received": True, "duplicate": True}
+
+    # 4. Route by event type.
+    etype = event["type"]
+    obj = event["data"]["object"]
+
+    if etype == "checkout.session.completed":
+        # Payment page finished. Fetch the subscription it created.
+        if obj.get("subscription"):
+            sub = stripe.Subscription.retrieve(obj["subscription"])
+            update_user_from_subscription(sub)
+
+    elif etype in ("customer.subscription.created", "customer.subscription.updated"):
+        update_user_from_subscription(obj)
+
+    elif etype == "customer.subscription.deleted":
+        update_user_from_subscription(obj)   # status becomes "canceled"
+
+    elif etype == "invoice.payment_failed":
+        print("Payment failed for customer", obj.get("customer"))
+        # Subscription status will flip to past_due via subscription.updated.
+
+    else:
+        print("Unhandled event type", etype)
+
+    PROCESSED_EVENTS.add(event["id"])
+    # 5. Reply 2xx quickly. Non-2xx makes Stripe retry for up to 3 days.
+    return {"received": True}
+
+
+@app.get("/me")
+def me():
+    """Debug endpoint: what does our app currently believe about the user?"""
+    return FAKE_USER
+
+
+@app.get("/premium")
+def premium():
+    """Example of gating a feature by subscription state (set by webhooks)."""
+    if FAKE_USER["subscription_status"] not in ("active", "trialing"):
+        raise HTTPException(status_code=402, detail="Subscription required")
+    return {"message": "Welcome to the premium area"}

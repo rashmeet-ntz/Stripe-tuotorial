@@ -7,7 +7,7 @@ My learning log for integrating Stripe into any SaaS app. Start with [GUIDE.md](
 | [1](lessons/lesson-01-setup.md) | Setup + first Stripe call | todo |
 | [2](lessons/lesson-02-products-prices.md) | Products and Prices | todo |
 | [3](lessons/lesson-03-checkout.md) | Checkout Session | todo |
-| 4 | Webhooks | todo |
+| [4](lessons/lesson-04-webhooks.md) | Webhooks | todo |
 | 5 | Persist subscription state | todo |
 | 6 | Customer Portal | todo |
 | 7 | Edge cases + going live | todo |
